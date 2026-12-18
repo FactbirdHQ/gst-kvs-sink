@@ -130,14 +130,16 @@ impl MediaUploader for GatedUploader {
         Box::pin(async move {
             self.inner.reset_calls.fetch_add(1, Ordering::SeqCst);
 
-            if self
+            // Its replacement `try_update` doesn't exist on older toolchains.
+            #[allow(deprecated)]
+            let simulate_failure = self
                 .inner
                 .reset_failures_remaining
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     remaining.checked_sub(1)
                 })
-                .is_ok()
-            {
+                .is_ok();
+            if simulate_failure {
                 debug!("GatedUploader: simulating reset_session failure");
                 return Err(KvsError::Connection("simulated reset failure".to_string()));
             }

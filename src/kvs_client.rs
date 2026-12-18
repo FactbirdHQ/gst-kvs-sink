@@ -3,6 +3,7 @@ use crate::media_uploader::MediaUploader;
 use anyhow::{Context, Result};
 use aws_config::meta::credentials::CredentialsProviderChain;
 use aws_credential_types::provider::ProvideCredentials;
+use aws_sdk_kinesisvideo::config::timeout::TimeoutConfig;
 use aws_sigv4::http_request::{
     SignableBody, SignableRequest, SigningInstructions, SigningSettings, sign,
 };
@@ -25,6 +26,11 @@ const STALE_CONNECTION_TIMEOUT_SECS: u64 = 30;
 const MAX_UNACKED_FRAGMENTS_WARNING: usize = 50;
 const FRAGMENT_STATUS_RETENTION: usize = 150;
 const FRAGMENT_STATUS_TIMEOUT_SECS: u64 = 120;
+const CONTROL_PLANE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_PLANE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONTROL_PLANE_MAX_ATTEMPTS: u32 = 3;
+// Worst case is describe + create + the 60s get_data_endpoint backoff, each bounded above.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(180);
 
 // ============================================================================
 // Type Definitions
@@ -220,10 +226,9 @@ impl KvsConnection {
             .await;
         let credentials_provider = config.credentials_provider().unwrap();
 
-        // Get data endpoint and create stream if needed
+        let kvs_client = Self::control_plane_client(&config, CONTROL_PLANE_ATTEMPT_TIMEOUT);
         let data_endpoint =
-            Self::get_or_create_stream(&self.stream_name, &self.region, &credentials_provider)
-                .await?;
+            Self::get_or_create_stream(&self.stream_name, &self.region, &kvs_client).await?;
         let url = format!("{data_endpoint}/putMedia");
 
         debug!("Connecting to KVS PutMedia endpoint: {}", url);
@@ -275,6 +280,16 @@ impl KvsConnection {
 
         info!("Persistent streaming connection setup complete");
         Ok(client.post(&url).headers(request_headers).body(body).send())
+    }
+
+    // Backstop for the non-SDK awaits in connect() (credential loading, signing):
+    // the backoff loop's max_elapsed_time is only checked between attempts.
+    async fn connect_with_timeout(
+        &mut self,
+    ) -> Result<impl Future<Output = Result<reqwest::Response, reqwest::Error>> + use<>> {
+        tokio::time::timeout(CONNECT_TIMEOUT, self.connect())
+            .await
+            .map_err(|_| anyhow::anyhow!("Connection setup timed out after {CONNECT_TIMEOUT:?}"))?
     }
 
     /// Send fragment over persistent connection
@@ -457,8 +472,7 @@ impl KvsConnection {
             self.producer_start_timestamp, self.next_fragment_num
         );
 
-        // Re-establish connection
-        let response_fut = self.connect().await?;
+        let response_fut = self.connect_with_timeout().await?;
 
         // Create channels for monitoring
         let (monitor_tx, monitor_rx) = oneshot::channel();
@@ -582,32 +596,45 @@ impl KvsConnection {
     // Static Helper Methods
     // ========================================================================
 
+    // The SDK defaults leave read/operation timeouts unset, so a control-plane
+    // response that never arrives would hang the reconnect loop forever.
+    fn control_plane_client(
+        config: &aws_types::SdkConfig,
+        operation_timeout: Duration,
+    ) -> aws_sdk_kinesisvideo::Client {
+        let timeouts = TimeoutConfig::builder()
+            .connect_timeout(CONTROL_PLANE_CONNECT_TIMEOUT)
+            .operation_attempt_timeout(operation_timeout)
+            .operation_timeout(operation_timeout * CONTROL_PLANE_MAX_ATTEMPTS)
+            .build();
+        let conf = aws_sdk_kinesisvideo::config::Builder::from(config)
+            .timeout_config(timeouts)
+            .build();
+        aws_sdk_kinesisvideo::Client::from_conf(conf)
+    }
+
     async fn get_or_create_stream(
         stream_name: &str,
         region: &str,
-        credentials_provider: &aws_credential_types::provider::SharedCredentialsProvider,
+        kvs_client: &aws_sdk_kinesisvideo::Client,
     ) -> Result<String> {
         debug!(
             "Fetching data endpoint for stream: {} in region: {}",
             stream_name, region
         );
 
-        let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .region(aws_types::region::Region::new(region.to_string()))
-            .credentials_provider(credentials_provider.clone())
-            .load()
-            .await;
-
-        let kvs_client = aws_sdk_kinesisvideo::Client::new(&config);
-
-        // Check if stream exists, create if not
-        if kvs_client
+        let describe = kvs_client
             .describe_stream()
             .stream_name(stream_name)
             .send()
-            .await
-            .is_err()
-        {
+            .await;
+        if let Err(e) = describe {
+            let not_found = e
+                .as_service_error()
+                .is_some_and(|e| e.is_resource_not_found_exception());
+            if !not_found {
+                return Err(e).context("Failed to describe stream");
+            }
             debug!("Stream {} does not exist, creating it", stream_name);
             kvs_client
                 .create_stream()
@@ -816,7 +843,7 @@ impl MediaUploader for KvsClient {
             );
 
             let mut connection = KvsConnection::new(&stream_name, &region);
-            let response_fut = connection.connect().await?;
+            let response_fut = connection.connect_with_timeout().await?;
 
             // Create channels for monitoring
             let (monitor_tx, monitor_rx) = oneshot::channel();
@@ -890,5 +917,122 @@ impl MediaUploader for KvsClient {
 
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_credential_types::Credentials;
+    use aws_credential_types::provider::SharedCredentialsProvider;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Fake control plane: records each request's path and answers with `respond(path)`,
+    /// or never answers when it returns None.
+    async fn fake_control_plane(
+        respond: fn(&str) -> Option<&'static str>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = paths.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                    seen.lock().unwrap().push(path.clone());
+                    match respond(&path) {
+                        Some(resp) => {
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                });
+            }
+        });
+        (url, paths)
+    }
+
+    fn test_client(endpoint: &str) -> aws_sdk_kinesisvideo::Client {
+        let config = aws_types::SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .region(aws_types::region::Region::new("eu-west-1"))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                "AKID", "SECRET", None, None, "test",
+            )))
+            .endpoint_url(endpoint)
+            .build();
+        KvsConnection::control_plane_client(&config, Duration::from_millis(200))
+    }
+
+    #[tokio::test]
+    async fn unanswered_describe_times_out_instead_of_hanging() {
+        let (url, paths) = fake_control_plane(|_| None).await;
+        let client = test_client(&url);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            KvsConnection::get_or_create_stream("s", "eu-west-1", &client),
+        )
+        .await
+        .expect("get_or_create_stream hung on an unanswered request");
+
+        assert!(result.is_err());
+        assert!(
+            !paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("createStream"))
+        );
+    }
+
+    #[tokio::test]
+    async fn describe_failure_other_than_not_found_does_not_create_stream() {
+        let (url, paths) = fake_control_plane(|_| {
+            Some("HTTP/1.1 403 Forbidden\r\nx-amzn-ErrorType: AccessDeniedException\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}")
+        })
+        .await;
+        let client = test_client(&url);
+
+        let err = KvsConnection::get_or_create_stream("s", "eu-west-1", &client)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("describe"), "{err:#}");
+        assert!(
+            !paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("createStream"))
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_stream_is_created() {
+        let (url, paths) = fake_control_plane(|path| {
+            Some(match path {
+                "/describeStream" => "HTTP/1.1 404 Not Found\r\nx-amzn-ErrorType: ResourceNotFoundException\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}",
+                "/createStream" => "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}",
+                _ => "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 39\r\n\r\n{\"DataEndpoint\":\"https://example.test\"}",
+            })
+        })
+        .await;
+        let client = test_client(&url);
+
+        let endpoint = KvsConnection::get_or_create_stream("s", "eu-west-1", &client)
+            .await
+            .unwrap();
+
+        assert_eq!(endpoint, "https://example.test");
+        assert!(paths.lock().unwrap().iter().any(|p| p == "/createStream"));
     }
 }
